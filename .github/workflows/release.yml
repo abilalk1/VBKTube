@@ -10,6 +10,10 @@ permissions:
 
 jobs:
   build:
+    # Releases are currently built and signed locally. This job only runs once
+    # the signing secrets are added and the repository variable
+    # ENABLE_RELEASE_WORKFLOW is set to 'true'; otherwise it is skipped.
+    if: ${{ vars.ENABLE_RELEASE_WORKFLOW == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
