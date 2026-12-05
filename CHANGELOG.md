@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.1
+
+### Fixes
+- Instagram: carousel posts and reels that could not be found without logging in are now detected, including every slide of a carousel.
+- Instagram: "Share" links (`/share/...`) and links redirected to the login page now resolve to the real post.
+- Downloads: if a media link has expired by the time a download starts or is retried, VBKTube analyzes the post again and downloads with a fresh link.
+- Instagram carousel videos keep their original sound; post music is only added to silent clips.
+- Built-in browser: embedded videos, audio and iframes (YouTube, Vimeo and others) are detected earlier and on pages that change without reloading.
+- Clearer message when an Instagram post is private, deleted or temporarily rate-limited.
+
 ## v1.0.0
 
 First public release.

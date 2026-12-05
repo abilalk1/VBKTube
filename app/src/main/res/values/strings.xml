@@ -34,6 +34,7 @@
     <string name="error_empty_url">Please enter or paste a valid URL</string>
     <string name="error_invalid_url">Invalid URL format. Please include http:// or https://</string>
     <string name="error_instagram_story_login_required">To download Instagram stories and highlights, please log in once to your Instagram account in the Browser tab or open the story directly in the Browser tab.</string>
+    <string name="error_instagram_unavailable">Could not get this Instagram post. It may be private or deleted, or Instagram may be limiting requests for a few minutes. Log in to Instagram once in the Browser tab and try again.</string>
     <string name="error_extraction_failed">Could not extract video streams. Try opening the page in the built-in Browser tab or updating services in Settings.</string>
     <string name="clipboard_empty">Clipboard is empty</string>
     <string name="clipboard_detected">Link pasted from clipboard</string>

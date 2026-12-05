@@ -574,7 +574,7 @@ public class DownloadService extends Service {
 
         try {
             throwIfCanceled(taskId);
-            runDownload(task, formatId, workDir, workPrefix, ext);
+            runDownloadWithLinkRefresh(task, formatId, workDir, workPrefix, ext);
         } catch (Exception e) {
             // The worker (not handleCancel) owns cleanup of its work files.
             deleteTaskWorkFiles(getApplicationContext(), taskId);
@@ -771,6 +771,108 @@ public class DownloadService extends Service {
         }
         task.setExtension("m4a");
         return finalAudio;
+    }
+
+    private static boolean hasSignedUrlPrefix(String formatId) {
+        return formatId != null && (formatId.startsWith("direct_url:") || formatId.startsWith("newpipe_mux:")
+                || formatId.startsWith("image_audio_mux:") || formatId.startsWith("ffmpeg_mp3:"));
+    }
+
+    /** True for "link expired" signals: HTTP 401/403/410 or an HTML page returned instead of media. */
+    private boolean isExpiredLinkError(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof HttpStatusException) {
+                int c = ((HttpStatusException) t).code;
+                return c == 401 || c == 403 || c == 410;
+            }
+            if (t instanceof UserFacingException && str(R.string.error_html_response).equals(t.getMessage())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Runs the download; if a signed CDN url baked into the format id has expired (stale queue entry or Retry),
+     * re-analyzes the original post url once and downloads the matching fresh option instead.
+     */
+    private void runDownloadWithLinkRefresh(DownloadTask task, String formatId, File workDir, String workPrefix, String ext) throws Exception {
+        long taskId = task.getId();
+        try {
+            runDownload(task, formatId, workDir, workPrefix, ext);
+        } catch (Exception err) {
+            rethrowIfCanceled(taskId, err);
+            if (!hasSignedUrlPrefix(formatId) || !isExpiredLinkError(err) || !fallbackUsed.add(taskId)) {
+                throw err;
+            }
+            AnalyzedMedia fresh = null;
+            try {
+                fresh = reanalyzeSocialUrl(task.getUrl());
+            } catch (Exception reErr) {
+                Log.w(TAG, "Re-analysis after expired link failed", reErr);
+            }
+            throwIfCanceled(taskId);
+
+            MediaFormatOption chosen = fresh == null ? null : pickRefreshedOption(fresh.getFormatOptions(),
+                    task.getFormatLabel(), formatId, task.isAudioOnly(), ext);
+            if (chosen == null || chosen.getFormatId().equals(formatId)) {
+                throw err;
+            }
+            Log.w(TAG, "Signed url expired for task " + taskId + ", retrying with freshly extracted url", err);
+            deleteTaskWorkFiles(getApplicationContext(), taskId);
+            task.setProgress(0);
+            task.setSpeedAndEta(str(R.string.status_trying_fallback));
+            downloadDao.updateTask(task);
+            String freshExt = chosen.getExtension() != null && !chosen.getExtension().isEmpty()
+                    ? chosen.getExtension().toLowerCase(Locale.US) : ext;
+            // Like the yt-dlp fallback: the DB formatId stays the user's original choice, so every Retry re-analyzes.
+            runDownload(task, chosen.getFormatId(), workDir, workPrefix, freshExt);
+        }
+    }
+
+    /** Re-extracts media from a known social post url; null if the url is not a supported social url. */
+    private AnalyzedMedia reanalyzeSocialUrl(String url) throws Exception {
+        if (url == null) return null;
+        SocialPlatformExtractor social = new SocialPlatformExtractor(getApplicationContext(), httpClient);
+        if (SocialPlatformExtractor.isYouTubeUrl(url)) return social.extractYouTubeWithNewPipe(url);
+        if (SocialPlatformExtractor.isTwitterUrl(url)) return social.extractTwitterOrX(url);
+        if (SocialPlatformExtractor.isInstagramUrl(url)) return social.extractInstagram(url);
+        if (SocialPlatformExtractor.isTikTokUrl(url)) return social.extractTikTok(url);
+        if (SocialPlatformExtractor.isRedditUrl(url)) return social.extractReddit(url);
+        return null;
+    }
+
+    private static final java.util.regex.Pattern SLIDE_INDEX = java.util.regex.Pattern.compile("#(\\d+)");
+
+    private static String prefixOf(String formatId) {
+        int i = formatId == null ? -1 : formatId.indexOf(':');
+        return i < 0 ? "" : formatId.substring(0, i);
+    }
+
+    /**
+     * Finds the fresh option matching the one the user originally picked. Order: same label + same format-id
+     * prefix, then same label. For non-carousel media only: first option with the same audio/video kind and
+     * image/non-image kind. A label with a "#N" slide index never matches a different slide.
+     */
+    static MediaFormatOption pickRefreshedOption(List<MediaFormatOption> options, String label,
+                                                 String oldFormatId, boolean audioOnly, String ext) {
+        if (options == null) return null;
+        String oldPrefix = prefixOf(oldFormatId);
+        MediaFormatOption sameLabel = null;
+        for (MediaFormatOption o : options) {
+            String id = o.getFormatId();
+            if (!hasSignedUrlPrefix(id) || label == null || !label.equals(o.getLabel())) continue;
+            if (prefixOf(id).equals(oldPrefix)) return o;
+            if (sameLabel == null) sameLabel = o;
+        }
+        if (sameLabel != null) return sameLabel;
+        if (label != null && SLIDE_INDEX.matcher(label).find()) return null;
+        boolean wantImage = isImageExt(ext);
+        for (MediaFormatOption o : options) {
+            if (!hasSignedUrlPrefix(o.getFormatId()) || o.isAudioOnly() != audioOnly) continue;
+            if (isImageExt(o.getExtension()) == wantImage) return o;
+        }
+        return null;
     }
 
     /** Dispatches a download by format id. Never recurses back into the yt-dlp fallback for prefixed ids. */

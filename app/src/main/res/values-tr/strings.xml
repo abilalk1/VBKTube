@@ -34,6 +34,7 @@
     <string name="error_empty_url">Lütfen geçerli bir bağlantı girin veya yapıştırın</string>
     <string name="error_invalid_url">Geçersiz bağlantı formatı. Lütfen http:// veya https:// ile başladığından emin olun</string>
     <string name="error_instagram_story_login_required">Instagram hikaye ve öne çıkanları indirmek için lütfen Tarayıcı sekmesinden bir kez Instagram hesabınıza giriş yapın veya hikayeyi doğrudan Tarayıcı sekmesinde açın.</string>
+    <string name="error_instagram_unavailable">Bu Instagram gönderisi alınamadı. Gönderi gizli ya da silinmiş olabilir veya Instagram birkaç dakikalığına istekleri sınırlıyor olabilir. Tarayıcı sekmesinden bir kez Instagram\'a giriş yapıp tekrar deneyin.</string>
     <string name="error_extraction_failed">Bu bağlantıdan medya akışı alınamadı. Sayfayı Tarayıcı sekmesinde açmayı veya Ayarlar\'dan servisleri güncellemeyi deneyin.</string>
     <string name="clipboard_empty">Panoda metin bulunamadı</string>
     <string name="clipboard_detected">Bağlantı panodan yapıştırıldı</string>

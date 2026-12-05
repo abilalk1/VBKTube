@@ -722,7 +722,7 @@ public class SocialPlatformExtractor {
 
             // Check if this is an Instagram Story or Highlight URL (parse directly to avoid login redirect)
             InstagramStoryTarget storyTarget = parseStoryOrHighlightUrl(rawUrl);
-            if (storyTarget == null) {
+            if (storyTarget == null && extractInstagramShortcode(rawUrl) == null) {
                 String resolvedUrl = resolveRedirectUrl(rawUrl);
                 storyTarget = parseStoryOrHighlightUrl(resolvedUrl);
             }
@@ -734,12 +734,16 @@ public class SocialPlatformExtractor {
                 }
             }
 
-            String resolvedUrl = resolveRedirectUrl(rawUrl);
-            String shortcode = extractInstagramShortcode(resolvedUrl);
+            // Direct post/reel links already contain the shortcode; only share links
+            // (/share/p/<token>, /share/reel/<token>) need the redirect to be followed.
+            String resolvedUrl = rawUrl;
+            String shortcode = extractInstagramShortcode(rawUrl);
             if (shortcode == null) {
-                shortcode = extractInstagramShortcode(rawUrl);
+                resolvedUrl = resolveRedirectUrl(rawUrl);
+                shortcode = extractInstagramShortcode(resolvedUrl);
             }
             if (shortcode == null) {
+                Log.w(TAG, "Instagram shortcode not found for: " + rawUrl + " (resolved: " + resolvedUrl + ")");
                 return null;
             }
 
@@ -769,8 +773,12 @@ public class SocialPlatformExtractor {
         }
     }
 
-    private String shortcodeToMediaId(String shortcode) {
+    static String shortcodeToMediaId(String shortcode) {
         if (shortcode == null || shortcode.isEmpty()) return null;
+        // Private/restricted posts carry a 28-char suffix after the real 11-char code.
+        if (shortcode.length() > 28) {
+            shortcode = shortcode.substring(0, shortcode.length() - 28);
+        }
         String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         java.math.BigInteger id = java.math.BigInteger.ZERO;
         for (int i = 0; i < shortcode.length(); i++) {
@@ -983,6 +991,8 @@ public class SocialPlatformExtractor {
                                 : (slideMusic != null ? slideMusic[0] : postDashAudio);
 
                         if (slideVid != null && !slideVid.isEmpty()) {
+                            // DownloadService keeps the video's own audio when it has one and only
+                            // adds this track to silent slides (e.g. a muted clip under post music).
                             String fmtId = (audioToMux != null && !audioToMux.isEmpty())
                                     ? ("newpipe_mux:" + slideVid + "|" + audioToMux)
                                     : ("direct_url:" + slideVid);
@@ -1027,6 +1037,7 @@ public class SocialPlatformExtractor {
                     String audioToMux = postDashAudio != null ? postDashAudio
                             : (postMusic != null ? postMusic[0] : null);
                     if (vid != null && !vid.isEmpty()) {
+                        // Own audio is preserved by DownloadService; the extra track only fills silent videos.
                         String fmtId = (audioToMux != null && !audioToMux.isEmpty())
                                 ? ("newpipe_mux:" + vid + "|" + audioToMux)
                                 : ("direct_url:" + vid);
@@ -1077,7 +1088,10 @@ public class SocialPlatformExtractor {
                 }
 
                 if (!options.isEmpty()) {
-                    return new AnalyzedMedia(sourceUrl, title, uploader, 0, mainThumb, options, options.size() > 1);
+                    // Multi-media only for real carousels, not for a single post's "video + MP3" pair.
+                    boolean isCarousel = item.has("carousel_media") && item.get("carousel_media").isJsonArray()
+                            && options.size() > 1;
+                    return new AnalyzedMedia(sourceUrl, title, uploader, 0, mainThumb, options, isCarousel);
                 }
             }
         } catch (Exception e) {
@@ -1452,13 +1466,49 @@ public class SocialPlatformExtractor {
         return null;
     }
 
-    private String extractInstagramShortcode(String url) {
+    // Post/reel path, optionally prefixed by a username ("/user/reel/<code>").
+    // "/share/..." tokens are NOT shortcodes and must never be matched here.
+    private static final Pattern IG_SHORTCODE_PATTERN = Pattern.compile(
+            "(?:instagram\\.com|instagr\\.am)(?:/(?!share/)[A-Za-z0-9._]+)?/(?:reel|reels|p|tv)/(?!audio/)([A-Za-z0-9_-]+)");
+    private static final Pattern IG_LOGIN_NEXT_PATTERN = Pattern.compile("[?&]next=([^&#]+)");
+
+    /**
+     * Extracts the post shortcode from an Instagram URL. Also understands login-wall URLs
+     * ("/accounts/login/?next=%2Fp%2F<code>%2F") so a blocked redirect still yields the post.
+     */
+    public static String extractInstagramShortcode(String url) {
         if (url == null) return null;
-        Matcher m = Pattern.compile("instagram\\.com/(?:[^/]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)").matcher(url);
+        Matcher m = IG_SHORTCODE_PATTERN.matcher(url);
         if (m.find()) {
             return m.group(1);
         }
+        String fromNext = instagramUrlFromLoginNext(url);
+        if (fromNext != null) {
+            Matcher n = IG_SHORTCODE_PATTERN.matcher(fromNext);
+            if (n.find()) return n.group(1);
+        }
         return null;
+    }
+
+    /** "…/accounts/login/?next=%2Freel%2FXYZ%2F" -> "https://www.instagram.com/reel/XYZ/" (null if absent). */
+    static String instagramUrlFromLoginNext(String url) {
+        if (url == null || !url.contains("/accounts/login")) return null;
+        Matcher m = IG_LOGIN_NEXT_PATTERN.matcher(url);
+        if (!m.find()) return null;
+        try {
+            String next = java.net.URLDecoder.decode(m.group(1), "UTF-8");
+            if (next.startsWith("/")) return "https://www.instagram.com" + next;
+            if (next.startsWith("http") && isInstagramUrl(next)) return next;
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /** Canonical "https://www.instagram.com/p/<code>/" for a post/reel/share link, or null. */
+    public String canonicalInstagramPostUrl(String rawUrl) {
+        String sc = extractInstagramShortcode(rawUrl);
+        if (sc == null) sc = extractInstagramShortcode(resolveRedirectUrl(rawUrl));
+        return sc != null ? "https://www.instagram.com/p/" + sc + "/" : null;
     }
 
     private String getBestInstagramDisplayUrl(JsonObject node) {
@@ -1542,120 +1592,165 @@ public class SocialPlatformExtractor {
                         ? data.getAsJsonObject("shortcode_media") : null);
 
                 if (media == null) return null;
-
-                String videoUrl = media.has("video_url") && !media.get("video_url").isJsonNull()
-                        ? media.get("video_url").getAsString() : null;
-                String thumbUrl = getBestInstagramDisplayUrl(media);
-                long duration = media.has("video_duration") && !media.get("video_duration").isJsonNull()
-                        ? Math.round(media.get("video_duration").getAsDouble()) : 0;
-
-                String uploader = "Instagram";
-                if (media.has("owner") && media.get("owner").isJsonObject()) {
-                    JsonObject owner = media.getAsJsonObject("owner");
-                    if (owner.has("username") && !owner.get("username").isJsonNull()) {
-                        uploader = "@" + owner.get("username").getAsString();
-                    }
-                }
-
-                String title = (videoUrl != null ? "Instagram_Reel_" : "Instagram_Post_") + shortcode;
-                if (media.has("edge_media_to_caption") && media.get("edge_media_to_caption").isJsonObject()) {
-                    JsonArray edges = media.getAsJsonObject("edge_media_to_caption").getAsJsonArray("edges");
-                    if (edges != null && !edges.isEmpty()) {
-                        JsonObject node = edges.get(0).getAsJsonObject().getAsJsonObject("node");
-                        if (node != null && node.has("text")) {
-                            String caption = node.get("text").getAsString().trim();
-                            if (!caption.isEmpty()) {
-                                title = caption.length() > 80 ? caption.substring(0, 80) : caption;
-                            }
-                        }
-                    }
-                }
-
-                List<MediaFormatOption> options = new ArrayList<>();
-
-                // Check carousel sidecar children (multi-photo and multi-video posts)
-                if (media.has("edge_sidecar_to_children") && media.get("edge_sidecar_to_children").isJsonObject()) {
-                    JsonArray children = media.getAsJsonObject("edge_sidecar_to_children").getAsJsonArray("edges");
-                    if (children != null && !children.isEmpty()) {
-                        int idx = 1;
-                        for (JsonElement childEl : children) {
-                            if (!childEl.isJsonObject()) continue;
-                            JsonObject childNode = childEl.getAsJsonObject().getAsJsonObject("node");
-                            if (childNode == null) continue;
-
-                            String childVid = childNode.has("video_url") && !childNode.get("video_url").isJsonNull()
-                                    ? childNode.get("video_url").getAsString() : null;
-                            String childImg = getBestInstagramDisplayUrl(childNode);
-
-                            if (childVid != null && !childVid.isEmpty()) {
-                                options.add(new MediaFormatOption(
-                                        "direct_url:" + childVid,
-                                        "Kaydırma #" + idx + " • Video (MP4)",
-                                        uploader + " • " + idx + ". Kaydırma Videosu",
-                                        "mp4",
-                                        0,
-                                        false,
-                                        true,
-                                        childImg
-                                ));
-                            } else if (childImg != null && !childImg.isEmpty()) {
-                                options.add(new MediaFormatOption(
-                                        "direct_url:" + childImg,
-                                        "Kaydırma #" + idx + " • HD Fotoğraf (JPG)",
-                                        uploader + " • " + idx + ". Kaydırma Görseli",
-                                        "jpg",
-                                        0,
-                                        false,
-                                        true,
-                                        childImg
-                                ));
-                            }
-                            idx++;
-                        }
-                    }
-                }
-
-                // If not a carousel (or carousel had no options)
-                if (options.isEmpty()) {
-                    if (videoUrl != null && !videoUrl.isEmpty()) {
-                        options.add(new MediaFormatOption(
-                                "direct_url:" + videoUrl,
-                                "Full HD Reel / Video (MP4)",
-                                "MP4 • Orijinal Instagram Akışı",
-                                "mp4",
-                                0,
-                                false,
-                                true
-                        ));
-                        options.add(new MediaFormatOption(
-                                "ffmpeg_mp3:" + videoUrl,
-                                appContext.getString(R.string.format_best_audio),
-                                "MP3 • Reel Ses Dosyası (FFmpeg)",
-                                "mp3",
-                                0,
-                                true,
-                                false
-                        ));
-                    } else if (thumbUrl != null && !thumbUrl.isEmpty()) {
-                        // Single Photo Post!
-                        options.add(new MediaFormatOption(
-                                "direct_url:" + thumbUrl,
-                                "HD Fotoğraf (Orijinal)",
-                                "JPG • Yüksek Kalite Instagram Görseli",
-                                "jpg",
-                                0,
-                                false,
-                                true
-                        ));
-                    }
-                }
-
-                if (!options.isEmpty()) {
-                    return new AnalyzedMedia(sourceUrl, title, uploader, duration, thumbUrl, options, options.size() > 1);
-                }
+                return buildFromShortcodeMedia(media, sourceUrl, shortcode);
             }
         } catch (Exception e) {
             Log.w(TAG, "Instagram GraphQL failed: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /** Finds a "shortcode_media" / "xdt_shortcode_media" object anywhere inside a JSON tree. */
+    private static JsonObject findShortcodeMedia(JsonElement el, int depth) {
+        if (el == null || depth > 12) return null;
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            for (String key : new String[]{"xdt_shortcode_media", "shortcode_media"}) {
+                if (obj.has(key) && obj.get(key).isJsonObject()) return obj.getAsJsonObject(key);
+            }
+            for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+                JsonObject found = findShortcodeMedia(e.getValue(), depth + 1);
+                if (found != null) return found;
+            }
+        } else if (el.isJsonArray()) {
+            for (JsonElement child : el.getAsJsonArray()) {
+                JsonObject found = findShortcodeMedia(child, depth + 1);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    /** Pulls the full post JSON (incl. every carousel slide) out of an embed page's "contextJSON". */
+    private static JsonObject extractShortcodeMediaFromEmbedHtml(String html) {
+        if (html == null) return null;
+        try {
+            Matcher m = Pattern.compile("\"contextJSON\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\")").matcher(html);
+            if (m.find()) {
+                String json = JsonParser.parseString(m.group(1)).getAsString();
+                return findShortcodeMedia(JsonParser.parseString(json), 0);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Embed contextJSON parse failed: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private AnalyzedMedia buildFromShortcodeMedia(JsonObject media, String sourceUrl, String shortcode) {
+        String videoUrl = media.has("video_url") && !media.get("video_url").isJsonNull()
+                ? media.get("video_url").getAsString() : null;
+        String thumbUrl = getBestInstagramDisplayUrl(media);
+        long duration = media.has("video_duration") && !media.get("video_duration").isJsonNull()
+                ? Math.round(media.get("video_duration").getAsDouble()) : 0;
+
+        String uploader = "Instagram";
+        if (media.has("owner") && media.get("owner").isJsonObject()) {
+            JsonObject owner = media.getAsJsonObject("owner");
+            if (owner.has("username") && !owner.get("username").isJsonNull()) {
+                uploader = "@" + owner.get("username").getAsString();
+            }
+        }
+
+        String title = (videoUrl != null ? "Instagram_Reel_" : "Instagram_Post_") + shortcode;
+        if (media.has("edge_media_to_caption") && media.get("edge_media_to_caption").isJsonObject()) {
+            JsonArray edges = media.getAsJsonObject("edge_media_to_caption").getAsJsonArray("edges");
+            if (edges != null && !edges.isEmpty()) {
+                JsonObject node = edges.get(0).getAsJsonObject().getAsJsonObject("node");
+                if (node != null && node.has("text")) {
+                    String caption = node.get("text").getAsString().trim();
+                    if (!caption.isEmpty()) {
+                        title = caption.length() > 80 ? caption.substring(0, 80) : caption;
+                    }
+                }
+            }
+        }
+
+        List<MediaFormatOption> options = new ArrayList<>();
+        boolean fromSidecar = false;
+
+        // Check carousel sidecar children (multi-photo and multi-video posts)
+        if (media.has("edge_sidecar_to_children") && media.get("edge_sidecar_to_children").isJsonObject()) {
+            JsonArray children = media.getAsJsonObject("edge_sidecar_to_children").getAsJsonArray("edges");
+            if (children != null && !children.isEmpty()) {
+                int idx = 1;
+                for (JsonElement childEl : children) {
+                    if (!childEl.isJsonObject()) continue;
+                    JsonObject childNode = childEl.getAsJsonObject().getAsJsonObject("node");
+                    if (childNode == null) continue;
+
+                    String childVid = childNode.has("video_url") && !childNode.get("video_url").isJsonNull()
+                            ? childNode.get("video_url").getAsString() : null;
+                    String childImg = getBestInstagramDisplayUrl(childNode);
+
+                    if (childVid != null && !childVid.isEmpty()) {
+                        options.add(new MediaFormatOption(
+                                "direct_url:" + childVid,
+                                "Kaydırma #" + idx + " • Video (MP4)",
+                                uploader + " • " + idx + ". Kaydırma Videosu",
+                                "mp4",
+                                0,
+                                false,
+                                true,
+                                childImg
+                        ));
+                    } else if (childImg != null && !childImg.isEmpty()) {
+                        options.add(new MediaFormatOption(
+                                "direct_url:" + childImg,
+                                "Kaydırma #" + idx + " • HD Fotoğraf (JPG)",
+                                uploader + " • " + idx + ". Kaydırma Görseli",
+                                "jpg",
+                                0,
+                                false,
+                                true,
+                                childImg
+                        ));
+                    }
+                    idx++;
+                }
+                fromSidecar = !options.isEmpty();
+            }
+        }
+
+        // If not a carousel (or carousel had no options)
+        if (options.isEmpty()) {
+            if (videoUrl != null && !videoUrl.isEmpty()) {
+                options.add(new MediaFormatOption(
+                        "direct_url:" + videoUrl,
+                        "Full HD Reel / Video (MP4)",
+                        "MP4 • Orijinal Instagram Akışı",
+                        "mp4",
+                        0,
+                        false,
+                        true
+                ));
+                options.add(new MediaFormatOption(
+                        "ffmpeg_mp3:" + videoUrl,
+                        appContext.getString(R.string.format_best_audio),
+                        "MP3 • Reel Ses Dosyası (FFmpeg)",
+                        "mp3",
+                        0,
+                        true,
+                        false
+                ));
+            } else if (thumbUrl != null && !thumbUrl.isEmpty()) {
+                // Single Photo Post!
+                options.add(new MediaFormatOption(
+                        "direct_url:" + thumbUrl,
+                        "HD Fotoğraf (Orijinal)",
+                        "JPG • Yüksek Kalite Instagram Görseli",
+                        "jpg",
+                        0,
+                        false,
+                        true
+                ));
+            }
+        }
+
+        if (!options.isEmpty()) {
+            // Only a real carousel is multi-media; a single reel's "video + MP3" pair is not
+            // (otherwise the UI shows it as slides and names the file after the option details).
+            boolean isCarousel = fromSidecar && options.size() > 1;
+            return new AnalyzedMedia(sourceUrl, title, uploader, duration, thumbUrl, options, isCarousel);
         }
         return null;
     }
@@ -1667,7 +1762,13 @@ public class SocialPlatformExtractor {
                     .url(embedUrl)
                     .header("User-Agent", MOBILE_UA)
                     .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .header("Accept-Language", "en-US,en;q=0.9");
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    // Without the navigation header a browser sends, Instagram returns an empty
+                    // embed shell (no "contextJSON" post data) to logged-out clients.
+                    .header("Sec-Fetch-Mode", "navigate")
+                    .header("Sec-Fetch-Dest", "document")
+                    .header("Sec-Fetch-Site", "none")
+                    .header("Upgrade-Insecure-Requests", "1");
 
             String cookie = CookieBridge.getCookieHeaderForUrl("https://www.instagram.com");
             if (cookie != null && !cookie.isEmpty()) {
@@ -1677,6 +1778,15 @@ public class SocialPlatformExtractor {
             try (Response resp = httpClient.newCall(reqBuilder.build()).execute()) {
                 if (!resp.isSuccessful() || resp.body() == null) return null;
                 String html = resp.body().string();
+
+                // Preferred: the embed page carries the full post JSON, with every carousel slide.
+                JsonObject embedded = extractShortcodeMediaFromEmbedHtml(html);
+                if (embedded != null) {
+                    AnalyzedMedia full = buildFromShortcodeMedia(embedded, sourceUrl, shortcode);
+                    if (full != null && !full.getFormatOptions().isEmpty()) {
+                        return full;
+                    }
+                }
 
                 String videoUrl = null;
                 // Match escaped video_url inside embed script JSON
@@ -2145,6 +2255,18 @@ public class SocialPlatformExtractor {
             try (Response response = httpClient.newCall(req.build()).execute()) {
                 String finalUrl = response.request().url().toString();
                 if (finalUrl.contains("/accounts/login")) {
+                    // Login wall: the real post is usually in "?next=" or in an earlier redirect hop
+                    // (e.g. /share/reel/<token> -> /reel/<code>/ -> /accounts/login/).
+                    String fromNext = instagramUrlFromLoginNext(finalUrl);
+                    if (fromNext != null) return fromNext;
+                    Response prior = response.priorResponse();
+                    while (prior != null) {
+                        String hop = prior.request().url().toString();
+                        if (!hop.contains("/accounts/login") && !hop.equals(url)) {
+                            return hop;
+                        }
+                        prior = prior.priorResponse();
+                    }
                     return url;
                 }
                 return finalUrl;

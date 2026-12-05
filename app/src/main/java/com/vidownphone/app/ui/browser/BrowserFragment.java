@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -49,6 +50,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class BrowserFragment extends Fragment implements DetectedMediaBottomSheet.Callbacks {
 
@@ -56,6 +60,9 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
     private static final String STATE_WEBVIEW = "browser_webview_state";
     private static final String STATE_LAST_URL = "browser_last_url";
     private static final int MAX_DETECTED_ITEMS = 8;
+    private static final String TAG = "VBKSniffer";
+    // Inject the sniffer early (while the page is still loading) instead of waiting for onPageFinished
+    private static final int EARLY_INJECT_PROGRESS = 40;
 
     private FragmentBrowserBinding binding;
     // Own WebView reference (replaced if the render process dies)
@@ -79,6 +86,11 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
     private String lastKnownUrl = null;
     private boolean webViewPaused = false;
     private boolean usingWebMessageListener = false;
+    // True once the sniffer was registered as a document-start script (runs in every new page automatically)
+    private boolean usingDocumentStartScript = false;
+    private boolean earlyInjectDone = false;
+    // Bridge messages are parsed off the UI thread, in arrival order
+    private final ExecutorService detectorExecutor = Executors.newSingleThreadExecutor();
     // Fullscreen custom view (video)
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
@@ -208,6 +220,7 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
         }
 
         installBridge(webView);
+        installDocumentStartSniffer(webView);
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -218,6 +231,12 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                     binding.browserProgress.setProgress(newProgress);
                 } else {
                     binding.browserProgress.setVisibility(View.GONE);
+                }
+                // Fallback for WebViews without document-start scripts: heavy pages (ads, trackers) can
+                // take many seconds to reach onPageFinished, so do not wait for it to start detecting.
+                if (!usingDocumentStartScript && !earlyInjectDone && newProgress >= EARLY_INJECT_PROGRESS) {
+                    earlyInjectDone = true;
+                    injectMediaSnifferScript(view);
                 }
             }
 
@@ -239,6 +258,7 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 if (binding == null) return;
                 currentMainFrameUrl = url;
                 lastKnownUrl = url;
+                earlyInjectDone = false;
                 setUrlBarText(url);
                 synchronized (activeStreamsMap) {
                     activeStreamsMap.clear();
@@ -767,7 +787,7 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
         }
         String cleanPath = rawUrl.toLowerCase(Locale.US).split("\\?")[0];
         boolean isVideo = cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m3u8")
-                || cleanPath.endsWith(".webm") || cleanPath.endsWith(".mov");
+                || cleanPath.endsWith(".webm") || cleanPath.endsWith(".mov") || cleanPath.endsWith(".m4v");
         boolean isAudio = cleanPath.endsWith(".mp3") || cleanPath.endsWith(".m4a")
                 || cleanPath.endsWith(".aac") || cleanPath.endsWith(".ogg");
 
@@ -851,7 +871,8 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
             String key = ds.getMapKey();
             if (!activeStreamsMap.containsKey(key)) {
                 activeStreamsMap.put(key, ds);
-                trimMapToLimit();
+                trimMapToLimit(key);
+                Log.d(TAG, "network stream: " + ext + " (" + activeStreamsMap.size() + " items)");
                 if (getActivity() != null) {
                     getActivity().runOnUiThread(this::updateGrabberFab);
                 }
@@ -859,11 +880,42 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
         }
     }
 
-    private void trimMapToLimit() {
+    /**
+     * Shrinks the map to MAX_DETECTED_ITEMS. The map starts with the items currently on screen, so
+     * the first entry must not be evicted blindly: drop the last (least relevant) image first, and
+     * only when no image is left, the oldest other entry. {@code keepKey} (the item just added) stays.
+     */
+    private void trimMapToLimit(String keepKey) {
         while (activeStreamsMap.size() > MAX_DETECTED_ITEMS) {
-            String oldestKey = activeStreamsMap.keySet().iterator().next();
-            activeStreamsMap.remove(oldestKey);
+            String lastImageKey = null;
+            String oldestOtherKey = null;
+            for (Map.Entry<String, DetectedStream> entry : activeStreamsMap.entrySet()) {
+                String k = entry.getKey();
+                if (k.equals(keepKey)) continue;
+                if (entry.getValue().isImage()) {
+                    lastImageKey = k;
+                } else if (oldestOtherKey == null) {
+                    oldestOtherKey = k;
+                }
+            }
+            String victim = lastImageKey != null ? lastImageKey : oldestOtherKey;
+            if (victim == null) break;
+            activeStreamsMap.remove(victim);
         }
+    }
+
+    private static boolean isInstagramLikePage(@Nullable String pageUrl) {
+        if (pageUrl == null) return false;
+        String host;
+        try {
+            host = Uri.parse(pageUrl).getHost();
+        } catch (Exception e) {
+            return false;
+        }
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.US);
+        return host.equals("instagram.com") || host.endsWith(".instagram.com")
+                || host.equals("facebook.com") || host.endsWith(".facebook.com");
     }
 
     private void updateGrabberFab() {
@@ -879,10 +931,89 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
         }
     }
 
+    /**
+     * Registers the sniffer as a document-start script, so it is present in every new page from the
+     * first byte (MutationObserver then sees media as it is inserted) instead of only after
+     * onPageFinished. The later evaluateJavascript() calls just trigger a rescan (window flag).
+     */
+    private void installDocumentStartSniffer(WebView target) {
+        usingDocumentStartScript = false;
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            Log.d(TAG, "document-start script not supported, using progress/onPageFinished injection");
+            return;
+        }
+        try {
+            Set<String> origins = new java.util.HashSet<>();
+            origins.add("*");
+            WebViewCompat.addDocumentStartJavaScript(target, MEDIA_SNIFFER_JS, origins);
+            usingDocumentStartScript = true;
+            Log.d(TAG, "document-start sniffer installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "document-start sniffer failed", t);
+        }
+    }
+
     private void injectMediaSnifferScript(WebView webView) {
-        String js = "javascript:(function() {" +
-                "if (window.__vbkSnifferActive) { window.__vbkScanNow && window.__vbkScanNow(); return; }" +
+        if (webView == null) return;
+        webView.evaluateJavascript(MEDIA_SNIFFER_JS, null);
+    }
+
+    /*
+     * Injected media sniffer. Safe to inject many times: the second run only triggers a rescan.
+     * Scans are event driven (DOM mutations with media, media events, SPA navigation, scroll/touch)
+     * and throttled; a slow interval stays as a safety net.
+     */
+    private static final String MEDIA_SNIFFER_JS = "(function() {" +
+                "try {" +
+                "if (window.top !== window) return;" +
+                "if (window.__vbkSnifferActive) { window.__vbkRescan && window.__vbkRescan(); return; }" +
                 "window.__vbkSnifferActive = true;" +
+                "function isIgHost() {" +
+                "  return /(^|\\.)(instagram|facebook)\\.com$/i.test(location.hostname || '');" +
+                "}" +
+                "function videoSrcOf(m) {" +
+                "  var s = m.currentSrc || m.src || '';" +
+                "  if (s) return s;" +
+                "  try {" +
+                "    var srcs = m.getElementsByTagName('source');" +
+                "    for (var i = 0; i < srcs.length; i++) {" +
+                "      var u = srcs[i].src || '';" +
+                "      if (u.indexOf('http') === 0) return u;" +
+                "    }" +
+                "  } catch (e) {}" +
+                "  return '';" +
+                "}" +
+                "function embedToPageUrl(src) {" +
+                "  var m;" +
+                "  if ((m = src.match(/youtube(?:-nocookie)?\\.com\\/embed\\/([A-Za-z0-9_-]{6,})/))) return 'https://www.youtube.com/watch?v=' + m[1];" +
+                "  if ((m = src.match(/player\\.vimeo\\.com\\/video\\/(\\d+)/))) return 'https://vimeo.com/' + m[1];" +
+                "  if ((m = src.match(/dailymotion\\.com\\/embed\\/video\\/([A-Za-z0-9]+)/))) return 'https://www.dailymotion.com/video/' + m[1];" +
+                "  if ((m = src.match(/instagram\\.com\\/(p|reel|tv)\\/([A-Za-z0-9_-]+)/))) return 'https://www.instagram.com/' + m[1] + '/' + m[2] + '/';" +
+                "  if ((m = src.match(/streamable\\.com\\/[eo]\\/([A-Za-z0-9]+)/))) return 'https://streamable.com/' + m[1];" +
+                "  if (src.indexOf('platform.twitter.com/embed') !== -1 && (m = src.match(/[?&]id=(\\d+)/))) return 'https://x.com/i/status/' + m[1];" +
+                "  if (src.indexOf('facebook.com/plugins/video.php') !== -1 && (m = src.match(/[?&]href=([^&]+)/))) {" +
+                "    try { var h = decodeURIComponent(m[1]); if (h.indexOf('http') === 0) return h; } catch (e) {}" +
+                "  }" +
+                "  return '';" +
+                "}" +
+                "function findVisibleEmbedUrl(vh, vw) {" +
+                "  var best = ''; var bestDist = 99999;" +
+                "  var frs = document.getElementsByTagName('iframe');" +
+                "  for (var i = 0; i < frs.length; i++) {" +
+                "    var f = frs[i];" +
+                "    var src = f.src || '';" +
+                "    if (src.indexOf('http') !== 0) src = f.getAttribute('data-src') || '';" +
+                "    if (src.indexOf('http') !== 0) continue;" +
+                "    var r = f.getBoundingClientRect();" +
+                "    if (r.width < 200 || r.height < 110) continue;" +
+                "    if (r.bottom <= 40 || r.top >= vh - 40 || r.right <= 40 || r.left >= vw - 40) continue;" +
+                "    var page = embedToPageUrl(src);" +
+                "    if (!page) continue;" +
+                "    var d = Math.abs((r.top + r.bottom) / 2 - vh / 2);" +
+                "    if (d < bestDist) { bestDist = d; best = page; }" +
+                "  }" +
+                "  return best;" +
+                "}" +
                 "function vbkSend(kind, a, b) {" +
                 "  try {" +
                 "    var br = window.VidownBridge;" +
@@ -913,6 +1044,9 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "  return el.currentSrc || el.src || '';" +
                 "}" +
                 "function captureVideoFrame(vEl) {" +
+                "  var key = vEl ? (vEl.currentSrc || vEl.src || '') : '';" +
+                // One canvas+JPEG encode per video source; a cross-origin (tainted) video is not retried every scan
+                "  if (vEl && vEl.__vbkFrameKey === key) return vEl.__vbkFrame || '';" +
                 "  try {" +
                 "    if (!vEl || !vEl.videoWidth || !vEl.videoHeight || vEl.readyState < 2) return '';" +
                 "    var c = document.createElement('canvas');" +
@@ -922,8 +1056,12 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "    c.height = Math.max(1, Math.round(vEl.videoHeight * scale));" +
                 "    var ctx = c.getContext('2d');" +
                 "    ctx.drawImage(vEl, 0, 0, c.width, c.height);" +
-                "    return c.toDataURL('image/jpeg', 0.65);" +
+                "    var data = c.toDataURL('image/jpeg', 0.65);" +
+                // Keep re-grabbing while still on the (often black) first frame of a playing video
+                "    if (vEl.currentTime > 0.1) { vEl.__vbkFrameKey = key; vEl.__vbkFrame = data; }" +
+                "    return data;" +
                 "  } catch(e) {" +
+                "    if (vEl) { vEl.__vbkFrameKey = key; vEl.__vbkFrame = ''; }" +
                 "    return '';" +
                 "  }" +
                 "}" +
@@ -967,6 +1105,10 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "  return '';" +
                 "}" +
                 "function findPostMeta(el) {" +
+                // Other sites: no Instagram-style post parsing (it walked every link of the whole page on each scan)
+                "  if (!isIgHost()) {" +
+                "    return { user: (location.hostname || '').replace(/^www\\./, ''), link: location.href, caption: '' };" +
+                "  }" +
                 "  var isStory = location.pathname.indexOf('/stories/') === 0;" +
                 "  var user = ''; var link = ''; var caption = '';" +
                 "  if (isStory) {" +
@@ -1016,12 +1158,16 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "  return { user: user || '@instagram', link: link || location.href, caption: caption };" +
                 "}" +
                 "function scanViewport() {" +
+                "  if (!document.body) return;" +
                 "  var vh = window.innerHeight || document.documentElement.clientHeight;" +
                 "  var vw = window.innerWidth || document.documentElement.clientWidth;" +
-                "  var isStory = location.pathname.indexOf('/stories/') === 0;" +
+                "  var igHost = isIgHost();" +
+                "  var isStory = igHost && location.pathname.indexOf('/stories/') === 0;" +
                 "  var items = [];" +
                 "  var activePermalink = '';" +
-                "  var articles = document.querySelectorAll('article');" +
+                // Only Instagram/Facebook posts are <article>s; on other sites an <article> wrapper hid
+                // embedded players placed outside it, so scan the whole viewport there.
+                "  var articles = igHost ? document.querySelectorAll('article') : [];" +
                 "  var targetRoot = null;" +
                 "  var bestDist = 99999;" +
                 "  for (var a = 0; a < articles.length; a++) {" +
@@ -1035,10 +1181,23 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "  if (!targetRoot) targetRoot = document;" +
                 "  var meta = findPostMeta(targetRoot === document ? document.body : targetRoot);" +
                 "  activePermalink = meta.link;" +
+                "  if (!igHost) {" +
+                "    var embedUrl = findVisibleEmbedUrl(vh, vw);" +
+                "    if (embedUrl) activePermalink = embedUrl;" +
+                "  }" +
                 "  var allAudioNodes = document.querySelectorAll('audio, video');" +
                 "  for (var ai = 0; ai < allAudioNodes.length; ai++) {" +
                 "    var an = allAudioNodes[ai];" +
                 "    var isAudTag = an.tagName.toLowerCase() === 'audio';" +
+                "    if (!igHost) {" +
+                // Other sites: a page <audio> player is its own item (the IG audio pairing buffer is not fed)
+                "      var oSrc = isAudTag ? videoSrcOf(an) : '';" +
+                "      if (oSrc.indexOf('http') === 0) {" +
+                "        items.push({ url: oSrc, title: meta.user + ' • Ses', subtitle: 'Sayfadaki Ses', thumb: ''," +
+                "                     isVideo: false, isAudio: true, onScreenNow: false });" +
+                "      }" +
+                "      continue;" +
+                "    }" +
                 "    var isZeroVid = (an.tagName.toLowerCase() === 'video' && an.readyState >= 1 && an.videoWidth === 0 && an.videoHeight === 0);" +
                 "    if (isAudTag || isZeroVid) {" +
                 "      var aSrc = an.currentSrc || an.src || '';" +
@@ -1053,7 +1212,9 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "  for (var k = 0; k < mediaNodes.length; k++) {" +
                 "    var m = mediaNodes[k];" +
                 "    var rect = m.getBoundingClientRect();" +
-                "    var bigEnough = rect.width >= 200 && rect.height >= 200;" +
+                "    var isVidEl = m.tagName.toLowerCase() === 'video';" +
+                // 16:9 players on a phone are ~200px tall at most, so a 200x200 minimum dropped them
+                "    var bigEnough = isVidEl ? (rect.width >= 150 && rect.height >= 80) : (rect.width >= 200 && rect.height >= 200);" +
                 "    if (!bigEnough) continue;" +
                 "    var inViewY = rect.bottom > 60 && rect.top < vh - 40;" +
                 "    if (!inViewY) continue;" +
@@ -1061,10 +1222,10 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "    if (!isCarousel && !inViewX) continue;" +
                 "    if (m.tagName.toLowerCase() === 'video') {" +
                 "      slideIdx++;" +
-                "      var vSrc = m.currentSrc || m.src || '';" +
+                "      var vSrc = videoSrcOf(m);" +
                 "      var poster = findPosterForVideo(m, targetRoot);" +
                 "      var hasVideoFrames = (m.videoWidth > 0 && m.videoHeight > 0);" +
-                "      var isAudioOnlyElem = (m.readyState >= 1 && m.videoWidth === 0 && m.videoHeight === 0);" +
+                "      var isAudioOnlyElem = igHost && (m.readyState >= 1 && m.videoWidth === 0 && m.videoHeight === 0);" +
                 "      var vUrl = (vSrc && vSrc.indexOf('http') === 0 && vSrc.indexOf('blob:') !== 0) ? vSrc : 'BLOB_ACTIVE_VIDEO';" +
                 "      var vTag = isStory ? 'Hikaye Videosu' : (isCarousel ? ('Kaydırma #' + slideIdx + ' Video') : 'Video');" +
                 "      items.push({" +
@@ -1094,26 +1255,84 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                 "    }" +
                 "  }" +
                 "  items.sort(function(x, y) { return (y.onScreenNow ? 1 : 0) - (x.onScreenNow ? 1 : 0); });" +
-                "  vbkSend('v', JSON.stringify(items.slice(0, 6)), activePermalink || location.href);" +
+                "  var payload = JSON.stringify(items.slice(0, 6));" +
+                "  var permalink = activePermalink || location.href;" +
+                // Event-driven scans run often: skip identical reports, but still refresh every 3 s.
+                // Not on Instagram/Facebook: there the app resolves blob videos/audio from network
+                // streams that may arrive after the scan, so every report counts.
+                "  var sig = permalink + '|' + payload;" +
+                "  var now = Date.now();" +
+                "  if (!igHost && sig === lastSentSig && now - lastSentAt < 3000) return;" +
+                "  lastSentSig = sig; lastSentAt = now;" +
+                "  vbkSend('v', payload, permalink);" +
                 "}" +
-                "window.__vbkScanNow = scanViewport;" +
-                "scanViewport();" +
-                "window.addEventListener('scroll', function() { clearTimeout(window.__vbkSt); window.__vbkSt = setTimeout(scanViewport, 300); }, true);" +
-                "document.addEventListener('touchend', function() { setTimeout(scanViewport, 350); }, true);" +
-                "document.addEventListener('loadedmetadata', function() { setTimeout(scanViewport, 100); }, true);" +
-                "document.addEventListener('loadeddata', function() { setTimeout(scanViewport, 120); }, true);" +
-                "document.addEventListener('play', function() { setTimeout(scanViewport, 150); }, true);" +
-                "document.addEventListener('playing', function() { setTimeout(scanViewport, 200); }, true);" +
+                "var lastSentSig = ''; var lastSentAt = 0;" +
+                "var scanTimer = 0;" +
+                "function safeScan() { try { scanViewport(); } catch (e) {} }" +
+                // Throttle: the first trigger wins, later ones within the delay ride along with it
+                "function scheduleScan(delay) {" +
+                "  if (scanTimer) return;" +
+                "  scanTimer = setTimeout(function() { scanTimer = 0; safeScan(); }, delay);" +
+                "}" +
+                // After SPA navigation the new content renders a bit later than the URL change
+                "function rescanSoon() {" +
+                "  scheduleScan(350);" +
+                "  setTimeout(function() { scheduleScan(50); }, 1200);" +
+                "}" +
+                "window.__vbkScanNow = safeScan;" +
+                "window.__vbkRescan = function() { safeScan(); rescanSoon(); };" +
+                "var MEDIA_TAGS = { VIDEO: 1, IMG: 1, SOURCE: 1, IFRAME: 1, AUDIO: 1 };" +
+                "function hasMedia(n) {" +
+                "  if (!n || n.nodeType !== 1) return false;" +
+                "  if (MEDIA_TAGS[n.tagName]) return true;" +
+                "  return !!(n.firstElementChild && n.querySelector && n.querySelector('video,img,iframe,audio,source'));" +
+                "}" +
+                "try {" +
+                "  new MutationObserver(function(recs) {" +
+                "    if (scanTimer) return;" +
+                "    for (var i = 0; i < recs.length; i++) {" +
+                "      var r = recs[i];" +
+                "      if (r.type === 'attributes') {" +
+                "        if (r.target && MEDIA_TAGS[r.target.tagName]) { scheduleScan(400); return; }" +
+                "        continue;" +
+                "      }" +
+                "      var added = r.addedNodes;" +
+                "      for (var j = 0; j < added.length; j++) {" +
+                "        if (hasMedia(added[j])) { scheduleScan(400); return; }" +
+                "      }" +
+                "    }" +
+                "  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'poster'] });" +
+                "} catch (e) {}" +
+                "try {" +
+                "  var origPush = history.pushState;" +
+                "  if (typeof origPush === 'function') {" +
+                "    history.pushState = function() {" +
+                "      var ret = origPush.apply(this, arguments);" +
+                "      try { rescanSoon(); } catch (e) {}" +
+                "      return ret;" +
+                "    };" +
+                "  }" +
+                "} catch (e) {}" +
+                "window.addEventListener('popstate', rescanSoon);" +
+                "window.addEventListener('hashchange', rescanSoon);" +
+                "document.addEventListener('DOMContentLoaded', function() { scheduleScan(50); });" +
+                "window.addEventListener('load', function() { scheduleScan(50); });" +
+                "window.addEventListener('scroll', function() { clearTimeout(window.__vbkSt); window.__vbkSt = setTimeout(safeScan, 300); }, true);" +
+                "document.addEventListener('touchend', function() { scheduleScan(350); }, true);" +
+                "document.addEventListener('loadedmetadata', function() { scheduleScan(100); }, true);" +
+                "document.addEventListener('loadeddata', function() { scheduleScan(120); }, true);" +
+                "document.addEventListener('play', function() { scheduleScan(150); }, true);" +
+                "document.addEventListener('playing', function() { scheduleScan(200); }, true);" +
                 "document.addEventListener('timeupdate', function(e) {" +
                 "  if (e.target && e.target.currentTime > 0.1 && !e.target.__vbkThumbCaptured) {" +
                 "    e.target.__vbkThumbCaptured = true;" +
-                "    scanViewport();" +
+                "    safeScan();" +
                 "  }" +
                 "}, true);" +
-                "setInterval(scanViewport, 1500);" +
+                "setInterval(safeScan, 1500);" +
+                "if (document.body) safeScan();" +
+                "} catch (e) {}" +
                 "})();";
-        webView.evaluateJavascript(js, null);
-    }
 
     public boolean canGoBack() {
         return binding != null && webView.canGoBack();
@@ -1235,12 +1454,32 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
 
     private void handleDomAudioStream(String audioSrcUrl) {
         if (!isTrustedPage() || !isHttpUrl(audioSrcUrl)) return;
-        bridgeImpl.onDomAudioStreamInternal(audioSrcUrl);
+        runOnDetectorThread(() -> bridgeImpl.onDomAudioStreamInternal(audioSrcUrl));
     }
 
     private void handleViewportMedia(String json, String permalink) {
         if (!isTrustedPage()) return;
-        bridgeImpl.onViewportMediaInternal(json, permalink);
+        String pageAtSend = currentMainFrameUrl;
+        runOnDetectorThread(() -> {
+            // Drop reports that were queued before a navigation (they would refill the cleared list)
+            if (!java.util.Objects.equals(pageAtSend, currentMainFrameUrl)) return;
+            bridgeImpl.onViewportMediaInternal(json, permalink);
+        });
+    }
+
+    /** WebMessageListener calls arrive on the UI thread; JSON/Base64 work must not block scrolling. */
+    private void runOnDetectorThread(Runnable work) {
+        try {
+            detectorExecutor.execute(() -> {
+                try {
+                    work.run();
+                } catch (Exception e) {
+                    Log.w(TAG, "detector task failed", e);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Fragment destroyed
+        }
     }
 
     private class MediaGrabberJsBridge {
@@ -1280,6 +1519,8 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
             try {
                 JSONArray arr = new JSONArray(jsonArrayStr);
                 List<DetectedStream> freshViewportList = new ArrayList<>();
+                // The network buffers (recentNetworkVideos/Audios) only hold Instagram/Facebook streams
+                boolean igPage = isInstagramLikePage(currentMainFrameUrl);
 
                 // First pass: check if there is a visible story/post image on screen (for photo-with-music stories)
                 String firstImageUrl = null;
@@ -1304,6 +1545,22 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                     String thumb = obj.optString("thumb", "");
                     boolean isVideo = obj.optBoolean("isVideo", false);
                     boolean isAudioOnlyElem = obj.optBoolean("isAudioOnlyElem", false);
+
+                    if (obj.optBoolean("isAudio", false)) {
+                        // <audio> player on a non-Instagram page
+                        if (!isHttpUrl(url)) continue;
+                        freshViewportList.add(new DetectedStream(url, title, "MP3 • Ses Dosyası", true,
+                                thumb.isEmpty() ? null : thumb));
+                        continue;
+                    }
+
+                    if (isVideo && !igPage) {
+                        // Other sites: only real URLs. MSE (blob:) players are picked up by network
+                        // capture (.m3u8/.mp4); the Instagram buffers would give an unrelated stream here.
+                        if (!isHttpUrl(url)) continue;
+                        freshViewportList.add(new DetectedStream(url, title, "MP4 • " + subtitle, false, thumb));
+                        continue;
+                    }
 
                     if (isVideo) {
                         // If the <video> element in DOM has videoWidth == 0 (audio-only player on a Photo-with-Music post/story),
@@ -1414,14 +1671,24 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
                             }
                             reordered.put(key, ds);
                         }
-                        for (Map.Entry<String, DetectedStream> entry : activeStreamsMap.entrySet()) {
-                            if (reordered.size() >= MAX_DETECTED_ITEMS) break;
-                            if (!reordered.containsKey(entry.getKey())) {
-                                reordered.put(entry.getKey(), entry.getValue());
+                        // Earlier videos/audio (e.g. a network-captured player stream) go before
+                        // earlier images, so a page full of pictures cannot push them out of the list.
+                        for (int pass = 0; pass < 2; pass++) {
+                            boolean wantImages = pass == 1;
+                            for (Map.Entry<String, DetectedStream> entry : activeStreamsMap.entrySet()) {
+                                if (reordered.size() >= MAX_DETECTED_ITEMS) break;
+                                if (entry.getValue().isImage() != wantImages) continue;
+                                if (!reordered.containsKey(entry.getKey())) {
+                                    reordered.put(entry.getKey(), entry.getValue());
+                                }
                             }
                         }
+                        int before = activeStreamsMap.size();
                         activeStreamsMap.clear();
                         activeStreamsMap.putAll(reordered);
+                        if (before != reordered.size()) {
+                            Log.d(TAG, "viewport items: " + freshViewportList.size() + ", total " + reordered.size());
+                        }
                     }
                     if (getActivity() != null) {
                         getActivity().runOnUiThread(BrowserFragment.this::updateGrabberFab);
@@ -1449,5 +1716,11 @@ public class BrowserFragment extends Fragment implements DetectedMediaBottomShee
         }
         super.onDestroyView();
         binding = null;
+    }
+
+    @Override
+    public void onDestroy() {
+        detectorExecutor.shutdownNow();
+        super.onDestroy();
     }
 }

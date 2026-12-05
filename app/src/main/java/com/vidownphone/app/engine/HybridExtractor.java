@@ -173,6 +173,17 @@ public class HybridExtractor {
                             return;
                         }
                     }
+                    // yt-dlp does not understand /share/... links: retry with the canonical /p/<code>/ URL
+                    if (st == null && SocialPlatformExtractor.extractInstagramShortcode(cleanUrl) == null) {
+                        String canonicalPost = socialExtractor.canonicalInstagramPostUrl(cleanUrl);
+                        if (canonicalPost != null && !canonicalPost.equals(cleanUrl)) {
+                            igYtDlp = extractWithYtDlp(canonicalPost, false);
+                            if (igYtDlp != null) {
+                                postSuccess(callback, igYtDlp);
+                                return;
+                            }
+                        }
+                    }
                     if (st != null) {
                         String cookie = CookieBridge.getCookieHeaderForUrl("https://www.instagram.com");
                         if (cookie == null || !cookie.contains("sessionid")) {
@@ -206,16 +217,25 @@ public class HybridExtractor {
                 }
 
                 // LAYER 3: Universal yt-dlp 0.18.1 Engine (Facebook, Vimeo, Dailymotion, Twitch, Kick, VK, SoundCloud, etc.)
-                AnalyzedMedia ytdlpMedia = extractWithYtDlp(cleanUrl, false);
-                if (ytdlpMedia != null) {
-                    postSuccess(callback, ytdlpMedia);
-                    return;
+                // Skipped for X / Instagram / TikTok: Layer 2 already ran yt-dlp on this exact URL and it
+                // failed, so a second identical run only made the user wait longer for the error.
+                boolean ytDlpAlreadyTried = SocialPlatformExtractor.isTwitterUrl(cleanUrl)
+                        || SocialPlatformExtractor.isInstagramUrl(cleanUrl)
+                        || SocialPlatformExtractor.isTikTokUrl(cleanUrl);
+                if (!ytDlpAlreadyTried) {
+                    AnalyzedMedia ytdlpMedia = extractWithYtDlp(cleanUrl, false);
+                    if (ytdlpMedia != null) {
+                        postSuccess(callback, ytdlpMedia);
+                        return;
+                    }
                 }
 
                 // LAYER 4: Deep HTTP / HTML / JSON-LD / HLS .m3u8 Scraper (beIN Sports, news/sports highlight sites, etc.)
                 AnalyzedMedia fallbackMedia = inspectHttpFallback(cleanUrl);
                 if (fallbackMedia != null) {
                     postSuccess(callback, fallbackMedia);
+                } else if (SocialPlatformExtractor.isInstagramUrl(cleanUrl)) {
+                    postError(callback, appContext.getString(R.string.error_instagram_unavailable));
                 } else {
                     postError(callback, appContext.getString(R.string.error_extraction_failed));
                 }
